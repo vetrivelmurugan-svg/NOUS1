@@ -1,0 +1,268 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                String    @id @default(cuid())
+  email             String    @unique
+  name              String
+  passwordHash      String?
+  googleId          String?   @unique
+  avatarUrl         String?
+  emailVerifiedAt   DateTime?
+  role              String    @default("USER")
+  plan              String    @default("FREE") // FREE | PRO | PREMIUM
+  stripeCustomerId  String?
+  timezone          String    @default("Asia/Kolkata")
+  timeFormat        String    @default("12h") // 12h | 24h
+  preferredLanguage String    @default("auto")
+  explanationLevel  String    @default("beginner") // beginner | intermediate | advanced
+  theme             String    @default("dark") // dark | light
+  memoryEnabled     Boolean   @default(true)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  sessions           Session[]
+  verificationTokens VerificationToken[]
+  conversations      Conversation[]
+  messages           Message[]
+  notebooks          Notebook[]
+  documents          Document[]
+  documentChunks     DocumentChunk[]
+  tasks              Task[]
+  libraryItems       LibraryItem[]
+  memoryEntries      MemoryEntry[]
+  generatedImages    GeneratedImage[]
+  usageRecords       UsageRecord[]
+  pluginConfigs      PluginConfig[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userAgent String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model VerificationToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  type      String // EMAIL_VERIFY | PASSWORD_RESET
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, type])
+}
+
+model Conversation {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String   @default("New Chat")
+  mode      String   @default("chat") // chat | learn | code | search | problem | notebook | shopping
+  provider  String?
+  model     String?
+  pinned    Boolean  @default(false)
+  archived  Boolean  @default(false)
+  saved     Boolean  @default(false)
+  folder    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages Message[]
+
+  @@index([userId, updatedAt])
+  @@index([userId, archived])
+}
+
+model Message {
+  id              String       @id @default(cuid())
+  conversationId  String
+  conversation    Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role            String // user | assistant | system
+  content         String
+  attachmentsJson String?
+  citationsJson   String?
+  provider        String?
+  model           String?
+  tokenCount      Int          @default(0)
+  createdAt       DateTime     @default(now())
+
+  @@index([conversationId, createdAt])
+  @@index([userId])
+}
+
+model Notebook {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  subject     String?
+  examPattern String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  documents Document[]
+  chunks    DocumentChunk[]
+
+  @@index([userId, updatedAt])
+}
+
+model Document {
+  id            String   @id @default(cuid())
+  notebookId    String
+  notebook      Notebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  filename      String
+  mimeType      String
+  sizeBytes     Int
+  storagePath   String
+  pageCount     Int      @default(1)
+  status        String   @default("READY") // PROCESSING | READY | FAILED
+  errorMessage  String?
+  summary       String?
+  extractedText String   @default("")
+  embeddingMode String   @default("lexical") // vector | lexical
+  createdAt     DateTime @default(now())
+
+  chunks DocumentChunk[]
+
+  @@index([notebookId])
+  @@index([userId])
+}
+
+model DocumentChunk {
+  id             String   @id @default(cuid())
+  documentId     String
+  document       Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  notebookId     String
+  notebook       Notebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  chunkIndex     Int
+  pageNumber     Int      @default(1)
+  content        String
+  embeddingJson  String?
+  embeddingModel String?
+
+  @@index([notebookId])
+  @@index([documentId])
+  @@index([userId])
+}
+
+model Task {
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  dueDate     DateTime?
+  timeSlot    String    @default("ANYTIME") // MORNING | AFTERNOON | EVENING | ANYTIME
+  priority    String    @default("MEDIUM") // LOW | MEDIUM | HIGH
+  completed   Boolean   @default(false)
+  completedAt DateTime?
+  reminderAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([userId, dueDate])
+  @@index([userId, completed])
+}
+
+model LibraryItem {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        String   @default("note") // note | answer | prompt | conversation | document | image | research | learning
+  title       String
+  content     String
+  folder      String   @default("General")
+  category    String   @default("General")
+  tagsJson    String   @default("[]")
+  sourceRefId String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([userId, updatedAt])
+  @@index([userId, type])
+}
+
+model MemoryEntry {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  key       String
+  value     String
+  category  String   @default("preference") // language | learning | style | coding | project | preference
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, key])
+  @@index([userId])
+}
+
+model GeneratedImage {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  prompt          String
+  mode            String   @default("text-to-image") // text-to-image | image-to-image | edit
+  aspectRatio     String   @default("1:1")
+  provider        String
+  model           String
+  imagePath       String?
+  sourceImagePath String?
+  status          String   @default("PENDING") // PENDING | COMPLETED | FAILED
+  errorMessage    String?
+  createdAt       DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model UsageRecord {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dateKey       String // YYYY-MM-DD
+  messagesCount Int      @default(0)
+  tokensCount   Int      @default(0)
+  uploadsCount  Int      @default(0)
+  imagesCount   Int      @default(0)
+  searchesCount Int      @default(0)
+  updatedAt     DateTime @updatedAt
+
+  @@unique([userId, dateKey])
+  @@index([userId])
+}
+
+model PluginConfig {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  pluginId  String
+  enabled   Boolean  @default(true)
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, pluginId])
+  @@index([userId])
+}
+
