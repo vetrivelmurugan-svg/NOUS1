@@ -8,10 +8,18 @@ export interface WebSearchResult {
   source: string;
 }
 
+export interface WebSearchImage {
+  imageUrl: string;
+  description?: string;
+  sourceUrl: string;
+  source: string;
+}
+
 export interface WebSearchResponse {
   provider: "tavily" | "brave" | "serper";
   query: string;
   results: WebSearchResult[];
+  images: WebSearchImage[];
 }
 
 function getHostname(url: string): string {
@@ -22,9 +30,19 @@ function getHostname(url: string): string {
   }
 }
 
+function isHttpUrl(url: string | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export async function runWebSearch(
   query: string,
-  options?: { maxResults?: number; shopping?: boolean }
+  options?: { maxResults?: number; shopping?: boolean; includeImages?: boolean }
 ): Promise<WebSearchResponse> {
   const maxResults = Math.min(Math.max(options?.maxResults ?? 6, 1), 10);
   const effectiveQuery = options?.shopping
@@ -33,6 +51,7 @@ export async function runWebSearch(
 
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
   if (tavilyKey) {
+    const wantImages = Boolean(options?.includeImages);
     const res = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -42,19 +61,60 @@ export async function runWebSearch(
         max_results: maxResults,
         search_depth: "basic",
         include_answer: false,
+        include_images: wantImages,
+        include_image_descriptions: wantImages,
       }),
     });
     if (!res.ok) {
       throw new AppError(`Tavily search failed (${res.status}).`, 502, "SEARCH_ERROR");
     }
+    type TavilyImage = string | { url?: string; description?: string };
     const data = (await res.json()) as {
+      images?: TavilyImage[];
       results?: Array<{
         title?: string;
         url?: string;
         content?: string;
         published_date?: string;
+        images?: TavilyImage[];
       }>;
     };
+
+    const images: WebSearchImage[] = [];
+    const seenImgs = new Set<string>();
+    const addImg = (item: TavilyImage, fallbackSourceUrl?: string) => {
+      const imgUrl = typeof item === "string" ? item : item?.url;
+      const desc = typeof item === "string" ? undefined : item?.description;
+      if (!isHttpUrl(imgUrl) || seenImgs.has(imgUrl)) return;
+      seenImgs.add(imgUrl);
+      const sourceUrl = isHttpUrl(fallbackSourceUrl) ? fallbackSourceUrl : imgUrl;
+      images.push({
+        imageUrl: imgUrl,
+        description: desc?.trim() || undefined,
+        sourceUrl,
+        source: getHostname(sourceUrl),
+      });
+    };
+
+    if (wantImages) {
+      // Prefer Tavily's top-level query-ranked images first (more diverse & relevant than one page's gallery)
+      for (const img of data.images ?? []) {
+        if (images.length >= 6) break;
+        addImg(img);
+      }
+      // Supplement from per-result images if fewer than 6 were returned
+      if (images.length < 6) {
+        for (const r of data.results ?? []) {
+          if (r.images?.length) {
+            for (const img of r.images) {
+              if (images.length >= 6) break;
+              addImg(img, r.url);
+            }
+          }
+        }
+      }
+    }
+
     return {
       provider: "tavily",
       query: effectiveQuery,
@@ -67,6 +127,7 @@ export async function runWebSearch(
           publishedDate: r.published_date,
           source: getHostname(r.url!),
         })),
+      images,
     };
   }
 
@@ -106,6 +167,7 @@ export async function runWebSearch(
           publishedDate: r.age,
           source: getHostname(r.url!),
         })),
+      images: [],
     };
   }
 
@@ -142,6 +204,7 @@ export async function runWebSearch(
           publishedDate: r.date,
           source: getHostname(r.link!),
         })),
+      images: [],
     };
   }
 

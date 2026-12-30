@@ -2,9 +2,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { requireUser } from "@/lib/auth";
-import { handleApiError } from "@/lib/errors";
+import { AppError, handleApiError } from "@/lib/errors";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { assertAndIncrementUsage } from "@/lib/usage";
+import { enhanceImagePrompt } from "@/lib/images/enhance-prompt";
 import { generateImageBuffer } from "@/lib/images/generate";
 import { saveUserBuffer } from "@/lib/storage";
 
@@ -40,8 +41,24 @@ export async function POST(req: Request) {
 
     await assertAndIncrementUsage(user.id, user.plan, "imagesCount", user.timezone);
 
+    // For text-to-image, rewrite any language / short request into a detailed English prompt
+    let finalPrompt = body.prompt;
+    let promptEnhanced = false;
+    if (body.mode === "text-to-image") {
+      const enhanced = await enhanceImagePrompt(body.prompt);
+      if (enhanced.refused) {
+        throw new AppError(
+          "Sorry, I cannot generate images for this request.",
+          400,
+          "UNSAFE_PROMPT"
+        );
+      }
+      finalPrompt = enhanced.prompt;
+      promptEnhanced = enhanced.enhanced;
+    }
+
     const output = await generateImageBuffer({
-      prompt: body.prompt,
+      prompt: finalPrompt,
       aspectRatio: body.aspectRatio,
       sourceImageBase64: body.sourceImageBase64,
       sourceImageMime: body.sourceImageMime,
@@ -67,7 +84,10 @@ export async function POST(req: Request) {
       },
     });
 
-    return NextResponse.json({ image: record }, { status: 201 });
+    return NextResponse.json(
+      { image: record, enhancedPrompt: promptEnhanced ? finalPrompt : undefined },
+      { status: 201 }
+    );
   } catch (error) {
     return handleApiError(error);
   }

@@ -2,8 +2,40 @@ import { AppError } from "@/lib/errors";
 import { getSystemCapabilities } from "@/lib/env";
 import type { AIProviderId, ResolvedProvider, StreamOptions } from "./types";
 
+function formatProviderHttpError(
+  providerName: string,
+  status: number,
+  rawBody: string,
+  model: string,
+  secretToRedact?: string
+): string {
+  const safeBody = secretToRedact ? rawBody.replaceAll(secretToRedact, "[REDACTED]") : rawBody;
+  let upstreamMessage = "";
+  try {
+    const parsed = JSON.parse(safeBody) as { error?: { message?: string } | string };
+    if (typeof parsed.error === "string") upstreamMessage = parsed.error;
+    else if (parsed.error?.message) upstreamMessage = parsed.error.message;
+  } catch {
+    upstreamMessage = safeBody.slice(0, 240);
+  }
+
+  let causeHint = "Check the provider status and settings.";
+  if (status === 401 || status === 403) causeHint = "Cause: wrong, expired, or restricted API key.";
+  else if (status === 404) causeHint = `Cause: wrong endpoint URL or unavailable model name ("${model}").`;
+  else if (status === 429) causeHint = "Cause: quota or rate limit exceeded.";
+  else if (status === 400) causeHint = "Cause: invalid API key format or bad request parameter.";
+
+  return `${providerName} API error (HTTP ${status}): ${upstreamMessage || "Request failed."} ${causeHint}`.trim();
+}
+
 export function resolveProvider(requested?: string | null): ResolvedProvider {
   const caps = getSystemCapabilities();
+  console.info("[AI KEY STATUS]", {
+    gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
+    anthropic: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
+    custom: Boolean(process.env.CUSTOM_LLM_BASE_URL?.trim()),
+  });
   const normalized = requested?.toLowerCase() as AIProviderId | undefined;
 
   if (normalized) {
@@ -101,13 +133,35 @@ async function* readSSELines(response: Response): AsyncGenerator<string> {
   }
 }
 
+const GEMINI_RETRY_DELAYS_MS = [1000, 2000, 4000];
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function* streamGemini(
   options: StreamOptions & { model: string }
 ): AsyncGenerator<string> {
   const apiKey = process.env.GEMINI_API_KEY!.trim();
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    options.model
-  )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim();
+  const modelsToTry =
+    fallbackModel && fallbackModel !== options.model
+      ? [options.model, fallbackModel]
+      : [options.model];
 
   const contents = options.messages
     .filter((m) => m.role !== "system")
@@ -133,30 +187,77 @@ async function* streamGemini(
       };
     });
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    signal: options.signal,
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: options.systemPrompt }],
-      },
-      contents,
-      generationConfig: {
-        temperature: options.temperature ?? 0.6,
-        maxOutputTokens: options.maxTokens ?? 4096,
-      },
-    }),
+  const payload = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: options.systemPrompt }],
+    },
+    contents,
+    generationConfig: {
+      temperature: options.temperature ?? 0.6,
+      maxOutputTokens: options.maxTokens ?? 4096,
+    },
   });
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    console.error("[GEMINI ERROR]", res.status, body.slice(0, 400));
-    throw new AppError(
-      `Gemini API error (${res.status}). Verify GEMINI_API_KEY and model "${options.model}".`,
-      502,
-      "AI_PROVIDER_ERROR"
-    );
+  let res: Response | null = null;
+  let lastTransientStatus: number | null = null;
+
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    const modelName = modelsToTry[mIdx];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      modelName
+    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+
+    for (let attempt = 0; attempt <= GEMINI_RETRY_DELAYS_MS.length; attempt++) {
+      res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: options.signal,
+        body: payload,
+      });
+
+      if (res.ok) break;
+
+      const status = res.status;
+      // Never retry client/auth/permission errors — they need a request or key fix
+      if (status === 400 || status === 401 || status === 403) {
+        const body = await res.text().catch(() => "");
+        const message = formatProviderHttpError("Gemini", status, body, modelName, apiKey);
+        console.error("[GEMINI ERROR]", message);
+        throw new AppError(message, 502, "AI_PROVIDER_ERROR");
+      }
+
+      const isTransient = status === 503 || status === 429;
+      if (isTransient) {
+        lastTransientStatus = status;
+        if (attempt < GEMINI_RETRY_DELAYS_MS.length) {
+          const jitter = Math.floor(Math.random() * 350);
+          const delay = GEMINI_RETRY_DELAYS_MS[attempt] + jitter;
+          console.warn(
+            `[GEMINI RETRY] model=${modelName} status=${status} attempt=${attempt + 1}/${GEMINI_RETRY_DELAYS_MS.length} wait=${delay}ms`
+          );
+          await sleepWithAbort(delay, options.signal);
+          continue;
+        }
+        // Retries exhausted for this model; move to fallback if available
+        console.warn(`[GEMINI FALLBACK] retries exhausted for model=${modelName} status=${status}`);
+        break;
+      }
+
+      // Other non-retryable HTTP error (e.g., 404 bad model name)
+      const body = await res.text().catch(() => "");
+      const message = formatProviderHttpError("Gemini", status, body, modelName, apiKey);
+      console.error("[GEMINI ERROR]", message);
+      throw new AppError(message, 502, "AI_PROVIDER_ERROR");
+    }
+
+    if (res?.ok) break;
+  }
+
+  if (!res || !res.ok) {
+    if (lastTransientStatus === 503 || lastTransientStatus === 429) {
+      throw new AppError("Server busy, please try again.", 503, "MODEL_BUSY");
+    }
+    throw new AppError("Gemini request failed. Please try again.", 502, "AI_PROVIDER_ERROR");
   }
 
   for await (const data of readSSELines(res)) {
@@ -219,12 +320,15 @@ async function* streamOpenAICompat(
 
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    console.error("[OPENAI-COMPAT ERROR]", res.status, body.slice(0, 400));
-    throw new AppError(
-      `AI provider error (${res.status}) from ${options.baseUrl}. Check API key and model "${options.model}".`,
-      502,
-      "AI_PROVIDER_ERROR"
+    const message = formatProviderHttpError(
+      options.baseUrl.includes("openai.com") ? "OpenAI" : "Custom LLM",
+      res.status,
+      body,
+      options.model,
+      options.apiKey
     );
+    console.error("[OPENAI-COMPAT ERROR]", message);
+    throw new AppError(message, 502, "AI_PROVIDER_ERROR");
   }
 
   for await (const data of readSSELines(res)) {
@@ -286,12 +390,9 @@ async function* streamAnthropic(
 
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    console.error("[ANTHROPIC ERROR]", res.status, body.slice(0, 400));
-    throw new AppError(
-      `Anthropic API error (${res.status}). Check ANTHROPIC_API_KEY and model "${options.model}".`,
-      502,
-      "AI_PROVIDER_ERROR"
-    );
+    const message = formatProviderHttpError("Anthropic", res.status, body, options.model, apiKey);
+    console.error("[ANTHROPIC ERROR]", message);
+    throw new AppError(message, 502, "AI_PROVIDER_ERROR");
   }
 
   for await (const data of readSSELines(res)) {

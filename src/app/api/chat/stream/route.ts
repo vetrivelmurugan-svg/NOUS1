@@ -123,19 +123,21 @@ export async function POST(req: Request) {
       });
     }
 
-    // Load recent conversation history
-    const history = await prisma.message.findMany({
+    // Load only the most recent 16 messages (prevents sending huge histories & keeps TTFT fast)
+    const recentHistory = await prisma.message.findMany({
       where: { conversationId: conversation.id, userId: user.id },
-      orderBy: { createdAt: "asc" },
-      take: 30,
+      orderBy: { createdAt: "desc" },
+      take: 16,
       select: { role: true, content: true },
     });
+    const history = recentHistory.reverse();
 
     // Optional RAG retrieval from notebook
     const citations: Array<{
-      type: "document" | "web";
+      type: "document" | "web" | "image";
       title: string;
       url?: string;
+      imageUrl?: string;
       pageNumber?: number;
       source?: string;
       publishedDate?: string;
@@ -173,19 +175,62 @@ export async function POST(req: Request) {
       }
     }
 
+    // Detect if the user is asking for a real image/photo (handles common typos like "phto", "img", "foto")
+    const wantsImage =
+      /\b(product\s+(image|photo|phto|pic|picture)|show\s+(me\s+)?(the\s+|a\s+)?(image|photo|phto|pic|picture)|give\s+(me\s+)?(the\s+|a\s+|an\s+)?(hd\s+)?[\w\s]{0,30}(image|photo|phto|phooto|foto|pic|picture|img|wallpaper)|images?|photos?|phto|phooto|foto|pictures?|pics?|img|wallpaper|looks?\s+like)\b/i.test(
+        body.message
+      );
+
     // Optional real-time web search
     const shouldSearch =
-      body.enableWebSearch || body.mode === "search" || body.mode === "shopping";
+      body.enableWebSearch ||
+      body.mode === "search" ||
+      body.mode === "shopping" ||
+      wantsImage;
     let searchNotice: string | undefined;
 
     if (shouldSearch) {
       if (caps.webSearch.configured) {
         try {
           await assertAndIncrementUsage(user.id, user.plan, "searchesCount", user.timezone);
-          const searchRes = await runWebSearch(body.message, {
+
+          // Normalize common image typos so web search returns sharp relevant photos
+          let searchQuery = body.message
+            .trim()
+            .replace(/\b(phto|phooto|foto)\b/gi, "photo")
+            .replace(/\bgive\s+(me\s+)?(the\s+)?/gi, "")
+            .trim();
+          const isGenericImageFollowup =
+            wantsImage &&
+            searchQuery
+              .toLowerCase()
+              .replace(
+                /\b(show|me|give|send|the|a|an|that|this|its|it|hd|high|quality|resolution|product|image|images|photo|photos|picture|pictures|pic|pics|img|wallpaper|of|please|plz|can|you|what|does|look|like)\b/g,
+                ""
+              )
+              .replace(/[^a-z0-9]+/g, "").length < 3;
+
+          if (isGenericImageFollowup) {
+            const priorUserMsg = [...history]
+              .slice(0, -1)
+              .reverse()
+              .find(
+                (m) =>
+                  m.role === "user" &&
+                  m.content.trim().length >= 3 &&
+                  !/^\s*(product\s+)?(image|photo|phto|pic|picture)s?\s*$/i.test(m.content)
+              );
+            if (priorUserMsg) {
+              searchQuery = `${priorUserMsg.content.trim().slice(0, 140)} high quality photo`;
+            }
+          }
+
+          const searchRes = await runWebSearch(searchQuery, {
             maxResults: 6,
             shopping: body.mode === "shopping",
+            includeImages: wantsImage || body.mode === "shopping",
           });
+
           if (searchRes.results.length > 0) {
             contextBlocks.push(buildUntrustedWebBlock(searchRes.results));
             for (const r of searchRes.results) {
@@ -197,6 +242,27 @@ export async function POST(req: Request) {
                 publishedDate: r.publishedDate,
                 snippet: r.snippet.slice(0, 220),
               });
+            }
+          }
+
+          if (wantsImage || body.mode === "shopping") {
+            if (searchRes.images.length > 0) {
+              for (const img of searchRes.images) {
+                citations.push({
+                  type: "image",
+                  title: img.description || `Product image (${img.source})`,
+                  imageUrl: img.imageUrl,
+                  url: img.sourceUrl,
+                  source: img.source,
+                });
+              }
+              contextBlocks.push(
+                "Note: Real HD photos from web search are displayed directly in a large photo card right inside the chat with source links. Reply in just 1 short line naming the photo (do NOT invent or embed markdown image URLs, and do NOT dump a long paragraph unless the user asked for details)."
+              );
+            } else if (wantsImage) {
+              contextBlocks.push(
+                "Note: No verified product images were returned by live web search for this query. Tell the user clearly that no real image was found, and NEVER invent image links."
+              );
             }
           }
         } catch (err) {

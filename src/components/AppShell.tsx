@@ -66,30 +66,51 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [hasMoreConvs, setHasMoreConvs] = useState(false);
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
+  const [loadingMoreConvs, setLoadingMoreConvs] = useState(false);
   const [activeConvFilter, setActiveConvFilter] = useState<"active" | "archived">("active");
 
-  const loadConversations = useCallback(async () => {
-    try {
-      const qs = new URLSearchParams({ filter: activeConvFilter });
-      if (searchQuery.trim()) qs.set("q", searchQuery.trim());
-      const res = await fetch(`/api/conversations?${qs.toString()}`, { cache: "no-store" });
-      if (res.ok) {
-        const data = (await res.json()) as { conversations: ConversationSummary[] };
-        setConversations(data.conversations ?? []);
+  const loadConversations = useCallback(
+    async (append = false, offsetValue = 0) => {
+      try {
+        if (append) setLoadingMoreConvs(true);
+        const qs = new URLSearchParams({
+          filter: activeConvFilter,
+          limit: "25",
+          offset: String(offsetValue),
+        });
+        if (searchQuery.trim()) qs.set("q", searchQuery.trim());
+        const res = await fetch(`/api/conversations?${qs.toString()}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            conversations: ConversationSummary[];
+            hasMore?: boolean;
+            nextOffset?: number | null;
+          };
+          setConversations((prev) =>
+            append ? [...prev, ...(data.conversations ?? [])] : data.conversations ?? []
+          );
+          setHasMoreConvs(Boolean(data.hasMore));
+          setNextOffset(data.nextOffset ?? null);
+        }
+      } catch {
+        // ignore transient errors
+      } finally {
+        if (append) setLoadingMoreConvs(false);
       }
-    } catch {
-      // ignore transient errors
-    }
-  }, [activeConvFilter, searchQuery]);
+    },
+    [activeConvFilter, searchQuery]
+  );
 
   useEffect(() => {
-    const timer = window.setTimeout(loadConversations, 150);
+    const timer = window.setTimeout(() => loadConversations(false, 0), 200);
     return () => window.clearTimeout(timer);
   }, [loadConversations]);
 
   // Listen for custom refresh events dispatched by ChatWorkspace
   useEffect(() => {
-    const handler = () => loadConversations();
+    const handler = () => loadConversations(false, 0);
     window.addEventListener("nous:conversations-changed", handler);
     return () => window.removeEventListener("nous:conversations-changed", handler);
   }, [loadConversations]);
@@ -282,6 +303,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </div>
               </div>
             ))
+          )}
+          {hasMoreConvs && nextOffset !== null && (
+            <button
+              type="button"
+              disabled={loadingMoreConvs}
+              onClick={() => loadConversations(true, nextOffset)}
+              className="mt-1 w-full rounded-lg border border-[var(--border)] py-1.5 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--text)] disabled:opacity-50"
+            >
+              {loadingMoreConvs ? "Loading…" : "Load more chats"}
+            </button>
           )}
         </div>
       </div>

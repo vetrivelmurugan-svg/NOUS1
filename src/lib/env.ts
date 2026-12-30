@@ -54,7 +54,7 @@ export function getSystemCapabilities(): SystemCapabilities {
       id: "gemini",
       name: "Google Gemini",
       configured: geminiKey,
-      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+      model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
       supportsVision: true,
       supportsEmbeddings: true,
       supportsImages: true,

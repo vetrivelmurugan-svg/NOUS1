@@ -13,30 +13,33 @@ const patchSchema = z.object({
 });
 
 export async function GET(
-  _req: Request,
+  req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     const user = await requireUser();
     const { id } = await context.params;
+    const url = new URL(req.url);
+    const limitRaw = Number(url.searchParams.get("limit") || 40);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 100) : 40;
+    const before = url.searchParams.get("before");
+    const beforeDate = before ? new Date(before) : null;
+    const validBefore = beforeDate && !Number.isNaN(beforeDate.getTime()) ? beforeDate : null;
 
     const conversation = await prisma.conversation.findFirst({
       where: { id, userId: user.id },
-      include: {
-        messages: {
-          orderBy: { createdAt: "asc" },
-          select: {
-            id: true,
-            role: true,
-            content: true,
-            attachmentsJson: true,
-            citationsJson: true,
-            provider: true,
-            model: true,
-            tokenCount: true,
-            createdAt: true,
-          },
-        },
+      select: {
+        id: true,
+        title: true,
+        mode: true,
+        provider: true,
+        model: true,
+        pinned: true,
+        archived: true,
+        saved: true,
+        folder: true,
+        createdAt: true,
+        updatedAt: true,
       },
     });
 
@@ -44,7 +47,39 @@ export async function GET(
       throw new AppError("Conversation not found.", 404, "NOT_FOUND");
     }
 
-    return NextResponse.json({ conversation });
+    const msgRows = await prisma.message.findMany({
+      where: {
+        conversationId: id,
+        userId: user.id,
+        ...(validBefore ? { createdAt: { lt: validBefore } } : {}),
+      },
+      orderBy: { createdAt: "desc" },
+      take: limit + 1,
+      select: {
+        id: true,
+        role: true,
+        content: true,
+        attachmentsJson: true,
+        citationsJson: true,
+        provider: true,
+        model: true,
+        tokenCount: true,
+        createdAt: true,
+      },
+    });
+
+    const hasMoreMessages = msgRows.length > limit;
+    const pageMessages = (hasMoreMessages ? msgRows.slice(0, limit) : msgRows).reverse();
+    const nextBefore =
+      hasMoreMessages && pageMessages.length > 0
+        ? pageMessages[0].createdAt.toISOString()
+        : null;
+
+    return NextResponse.json({
+      conversation: { ...conversation, messages: pageMessages },
+      hasMoreMessages,
+      nextBefore,
+    });
   } catch (error) {
     return handleApiError(error);
   }

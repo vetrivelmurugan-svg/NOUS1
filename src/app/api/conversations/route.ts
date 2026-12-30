@@ -38,10 +38,16 @@ export async function GET(req: Request) {
       ];
     }
 
-    const conversations = await prisma.conversation.findMany({
+    const limitRaw = Number(url.searchParams.get("limit") || 25);
+    const offsetRaw = Number(url.searchParams.get("offset") || 0);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 100) : 25;
+    const offset = Number.isFinite(offsetRaw) ? Math.max(Math.floor(offsetRaw), 0) : 0;
+
+    const rows = await prisma.conversation.findMany({
       where,
       orderBy: [{ pinned: "desc" }, { updatedAt: "desc" }],
-      take: 100,
+      skip: offset,
+      take: limit + 1,
       select: {
         id: true,
         title: true,
@@ -58,7 +64,13 @@ export async function GET(req: Request) {
       },
     });
 
-    return NextResponse.json({ conversations });
+    const hasMore = rows.length > limit;
+    const conversations = hasMore ? rows.slice(0, limit) : rows;
+    return NextResponse.json({
+      conversations,
+      hasMore,
+      nextOffset: hasMore ? offset + limit : null,
+    });
   } catch (error) {
     return handleApiError(error);
   }

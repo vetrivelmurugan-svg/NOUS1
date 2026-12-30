@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { MoodPickerCard } from "./MoodPickerCard";
 import { useAuth } from "./AuthProvider";
 import { useToast } from "./ToastProvider";
 import { cn, safeJsonParse } from "@/lib/utils";
@@ -35,9 +36,10 @@ import { cn, safeJsonParse } from "@/lib/utils";
 type ChatMode = "chat" | "learn" | "code" | "problem" | "notebook" | "search" | "shopping";
 
 interface Citation {
-  type?: "document" | "web";
+  type?: "document" | "web" | "image";
   title: string;
   url?: string;
+  imageUrl?: string;
   pageNumber?: number;
   source?: string;
   publishedDate?: string;
@@ -54,6 +56,20 @@ interface ChatMessage {
   provider?: string | null;
   model?: string | null;
   createdAt?: string;
+  queued?: boolean;
+  errorMessage?: string | null;
+}
+
+interface QueuedChatJob {
+  text: string;
+  tempUserId: string;
+  tempAssistantId: string;
+  editMessageId?: string;
+  regenerateFromMessageId?: string;
+  images: PendingImage[];
+  mode: ChatMode;
+  provider?: string;
+  enableWebSearch: boolean;
 }
 
 interface PendingImage {
@@ -82,12 +98,393 @@ const MODES: Array<{ id: ChatMode; label: string; icon: React.ComponentType<{ cl
   { id: "shopping", label: "Product Finder", icon: ShoppingBag },
 ];
 
-const STARTERS = [
-  "Explain recursion simply with a real-life example and a Python solution.",
-  "Enakku Operating Systems deadlock concept easy Tanglish-la explain pannunga.",
-  "Create a 10-mark exam-ready answer for DBMS Normalization (1NF to BCNF).",
-  "Compare two budget laptops for coding & college under ₹50,000.",
-];
+function parseMoodPicker(content: string): {
+  cleanContent: string;
+  picker: { question: string; options: string[]; isSongPicker: boolean } | null;
+} {
+  // Format 1: [[options: Choice 1 | Choice 2 | Choice 3]] (preceded by short follow-up question line)
+  const optionsMatch = /\[\[options:([^\]]+)\]\]/.exec(content);
+  if (optionsMatch) {
+    const options = optionsMatch[1]
+      .split("|")
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    const beforeRaw = content.slice(0, optionsMatch.index).trimEnd();
+    const afterRaw = content.slice(optionsMatch.index + optionsMatch[0].length).trim();
+    const lines = beforeRaw.split("\n");
+    const lastLine = (lines[lines.length - 1] ?? "").replace(/^\*+|\*+$/g, "").trim();
+    let question = "Next enna venum?";
+    let cleanBefore = beforeRaw;
+    if (lastLine.endsWith("?") && lastLine.length <= 140) {
+      question = lastLine;
+      cleanBefore = lines.slice(0, -1).join("\n").trimEnd();
+    }
+    const cleanContent = [cleanBefore, afterRaw].filter(Boolean).join("\n\n").trim();
+    const isSongPicker = /mood|song|music|playlist|paatu/i.test(
+      question + " " + options.join(" ")
+    );
+    if (options.length >= 2) {
+      return { cleanContent, picker: { question, options, isSongPicker } };
+    }
+    return { cleanContent, picker: null };
+  }
+
+  // Format 2: Legacy [[mood-picker:Question|Opt1|Opt2|...]]
+  const match = /\[\[mood-picker:([^\]]+)\]\]/.exec(content);
+  if (!match) {
+    return { cleanContent: content, picker: null };
+  }
+  const parts = match[1]
+    .split("|")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const cleanContent = content.replace(match[0], "").trim();
+  if (parts.length < 3) {
+    return { cleanContent, picker: null };
+  }
+  return {
+    cleanContent,
+    picker: {
+      question: parts[0],
+      options: parts.slice(1, 6),
+      isSongPicker: true,
+    },
+  };
+}
+
+function ChatImageGallery({ images }: { images: Citation[] }) {
+  const [hiddenUrls, setHiddenUrls] = useState<Record<string, boolean>>({});
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const visible = images.filter((c) => c.imageUrl && !hiddenUrls[c.imageUrl]);
+  if (visible.length === 0) return null;
+
+  const safeIdx = Math.min(activeIdx, visible.length - 1);
+  const hero = visible[safeIdx];
+
+  return (
+    <div className="mt-3 max-w-xl">
+      <div className="group relative overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-lg">
+        <a
+          href={hero.imageUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block"
+          title="Open full image"
+        >
+          <img
+            src={hero.imageUrl}
+            alt={hero.title}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() =>
+              setHiddenUrls((prev) => ({
+                ...prev,
+                [hero.imageUrl!]: true,
+              }))
+            }
+            className="max-h-[440px] w-full object-cover transition duration-300 group-hover:scale-[1.01]"
+          />
+        </a>
+        <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/75 via-black/35 to-transparent px-3.5 py-2.5 text-xs text-white">
+          <a
+            href={hero.url || hero.imageUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="truncate font-medium hover:underline"
+          >
+            {hero.source || "Source"} ↗
+          </a>
+          <a
+            href={hero.imageUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="shrink-0 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-medium backdrop-blur transition hover:bg-white/25"
+          >
+            Open HD
+          </a>
+        </div>
+      </div>
+
+      {visible.length > 1 && (
+        <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
+          {visible.slice(0, 6).map((c, i) => (
+            <button
+              key={c.imageUrl}
+              type="button"
+              onClick={() => setActiveIdx(i)}
+              className={cn(
+                "h-14 w-14 shrink-0 overflow-hidden rounded-xl border transition",
+                i === safeIdx
+                  ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
+                  : "border-[var(--border)] opacity-70 hover:opacity-100"
+              )}
+              title={c.title}
+            >
+              <img
+                src={c.imageUrl}
+                alt={c.title}
+                loading="lazy"
+                referrerPolicy="no-referrer"
+                onError={() =>
+                  setHiddenUrls((prev) => ({
+                    ...prev,
+                    [c.imageUrl!]: true,
+                  }))
+                }
+                className="h-full w-full object-cover"
+              />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const MessageItem = React.memo(function MessageItem({
+  msg,
+  isLastAssistant,
+  streaming,
+  isEditing,
+  editingText,
+  copied,
+  speaking,
+  prevUserContent,
+  onStartEdit,
+  onCancelEdit,
+  onChangeEditText,
+  onSubmitEdit,
+  onCopy,
+  onToggleSpeak,
+  onSave,
+  onRegenerate,
+  onRetryFailed,
+  onPickMood,
+}: {
+  msg: ChatMessage;
+  isLastAssistant: boolean;
+  streaming: boolean;
+  isEditing: boolean;
+  editingText: string;
+  copied: boolean;
+  speaking: boolean;
+  prevUserContent: string | null;
+  onStartEdit: (msg: ChatMessage) => void;
+  onCancelEdit: () => void;
+  onChangeEditText: (text: string) => void;
+  onSubmitEdit: (msgId: string) => void;
+  onCopy: (msg: ChatMessage) => void;
+  onToggleSpeak: (msg: ChatMessage) => void;
+  onSave: (msg: ChatMessage) => void;
+  onRegenerate: (prompt: string, assistantId: string) => void;
+  onRetryFailed: (prompt: string, assistantId: string) => void;
+  onPickMood: (mood: string) => void;
+}) {
+  const isUser = msg.role === "user";
+  const parsed = !isUser && msg.content ? parseMoodPicker(msg.content) : null;
+  const displayContent = parsed ? parsed.cleanContent : msg.content;
+  return (
+    <div
+      className={cn(
+        "animate-fade-up flex flex-col",
+        isUser ? "items-end" : "items-start"
+      )}
+    >
+      {isUser ? (
+        <div className="max-w-[88%] rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3 text-[16px] leading-relaxed sm:max-w-[78%]">
+          {isEditing ? (
+            <div className="space-y-2">
+              <textarea
+                value={editingText}
+                onChange={(e) => onChangeEditText(e.target.value)}
+                className="input-field w-full p-2 text-sm"
+                rows={3}
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onCancelEdit}
+                  className="btn-secondary rounded-lg px-2.5 py-1 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSubmitEdit(msg.id)}
+                  className="btn-primary rounded-lg px-2.5 py-1 text-xs"
+                >
+                  Send
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {msg.attachments && msg.attachments.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {msg.attachments.map((att, i) => (
+                    <span
+                      key={i}
+                      className="rounded-md border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                    >
+                      {att.filename}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <p className="whitespace-pre-wrap">{msg.content}</p>
+              <div className="mt-1.5 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => onStartEdit(msg)}
+                  className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text)]"
+                >
+                  <Edit3 className="h-3 w-3" /> Edit
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="w-full">
+          <div className="mb-1.5 flex items-center gap-2 text-[14px] uppercase tracking-wider text-[var(--text-muted)]">
+            <span className="font-semibold text-[var(--text)]">NOUS</span>
+            {msg.provider && (
+              <span>
+                {msg.provider}
+                {msg.model ? ` · ${msg.model}` : ""}
+              </span>
+            )}
+          </div>
+
+          {displayContent ? (
+            <>
+              <MarkdownRenderer content={displayContent} />
+              {parsed?.picker && (
+                <MoodPickerCard
+                  question={parsed.picker.question}
+                  options={parsed.picker.options}
+                  onSuggest={onPickMood}
+                  actionLabel={parsed.picker.isSongPicker ? "Suggest songs" : "Continue"}
+                  showHeadphones={parsed.picker.isSongPicker}
+                />
+              )}
+            </>
+          ) : msg.errorMessage ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-400">
+              <span>{msg.errorMessage}</span>
+              {prevUserContent && (
+                <button
+                  type="button"
+                  onClick={() => onRetryFailed(prevUserContent, msg.id)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-red-400/40 bg-red-500/15 px-3 py-1 font-medium text-red-200 transition hover:bg-red-500/25"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry
+                </button>
+              )}
+            </div>
+          ) : msg.queued ? (
+            <div className="py-1 text-xs italic text-[var(--text-muted)]">
+              Waiting in queue…
+            </div>
+          ) : streaming ? (
+            <div className="flex items-center gap-1.5 py-2">
+              <span className="typing-dot h-2 w-2 rounded-full bg-[var(--text)]" />
+              <span className="typing-dot h-2 w-2 rounded-full bg-[var(--text)]" />
+              <span className="typing-dot h-2 w-2 rounded-full bg-[var(--text)]" />
+            </div>
+          ) : null}
+
+          {msg.citations && msg.citations.some((c) => c.type === "image" && c.imageUrl) && (
+            <ChatImageGallery
+              images={msg.citations.filter((c) => c.type === "image" && c.imageUrl)}
+            />
+          )}
+
+          {msg.citations && msg.citations.some((c) => c.type !== "image") && (
+            <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3">
+              <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                Sources &amp; Citations
+              </div>
+              <div className="grid gap-1.5 sm:grid-cols-2">
+                {msg.citations
+                  .filter((c) => c.type !== "image")
+                  .slice(0, 6)
+                  .map((c, i) => (
+                    <div
+                      key={i}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs"
+                    >
+                      {c.url ? (
+                        <a
+                          href={c.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-medium underline-offset-2 hover:underline"
+                        >
+                          {c.title}
+                        </a>
+                      ) : (
+                        <div className="font-medium">
+                          {c.title}
+                          {c.pageNumber ? ` · p. ${c.pageNumber}` : ""}
+                        </div>
+                      )}
+                      <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        {c.source || c.retrievalMode || "document"}
+                        {c.publishedDate ? ` · ${c.publishedDate}` : ""}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {msg.content && !(streaming && isLastAssistant) && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1 text-[14px] text-[var(--text-muted)]">
+              <button
+                type="button"
+                onClick={() => onCopy(msg)}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
+              >
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? "Copied" : "Copy"}
+              </button>
+              <button
+                type="button"
+                onClick={() => onToggleSpeak(msg)}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
+              >
+                {speaking ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                {speaking ? "Stop audio" : "Listen"}
+              </button>
+              <button
+                type="button"
+                onClick={() => onSave(msg)}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
+              >
+                <Bookmark className="h-3.5 w-3.5" />
+                Save
+              </button>
+              {prevUserContent && (
+                <button
+                  type="button"
+                  onClick={() => onRegenerate(prevUserContent, msg.id)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Regenerate
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
 
 export function ChatWorkspace({
   initialMode = "chat",
@@ -111,6 +508,9 @@ export function ChatWorkspace({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [loadingConv, setLoadingConv] = useState(false);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [nextBefore, setNextBefore] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [enableWebSearch, setEnableWebSearch] = useState(initialMode === "search");
   const [selectedProvider, setSelectedProvider] = useState<string>("");
   const [caps, setCaps] = useState<Capabilities | null>(null);
@@ -124,6 +524,10 @@ export function ChatWorkspace({
   const [streamError, setStreamError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeConvIdRef = useRef<string | null>(notebookId ? null : urlConvId);
+  const queueRef = useRef<QueuedChatJob[]>([]);
+  const processingQueueRef = useRef(false);
+  const seqRef = useRef(0);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -139,16 +543,25 @@ export function ChatWorkspace({
   }, []);
 
   const loadConversation = useCallback(
-    async (id: string) => {
-      setLoadingConv(true);
-      setStreamError(null);
+    async (id: string, before?: string | null) => {
+      if (before) setLoadingOlder(true);
+      else {
+        setLoadingConv(true);
+        setStreamError(null);
+      }
       try {
-        const res = await fetch(`/api/conversations/${id}`, { cache: "no-store" });
+        const qs = new URLSearchParams({ limit: "40" });
+        if (before) qs.set("before", before);
+        const res = await fetch(`/api/conversations/${id}?${qs.toString()}`, {
+          cache: "no-store",
+        });
         if (!res.ok) {
           toast("Conversation not found.", "error");
           return;
         }
         const data = (await res.json()) as {
+          hasMoreMessages?: boolean;
+          nextBefore?: string | null;
           conversation: {
             id: string;
             title: string;
@@ -165,26 +578,33 @@ export function ChatWorkspace({
             }>;
           };
         };
-        setConversationId(data.conversation.id);
-        setConversationTitle(data.conversation.title);
-        setMode(data.conversation.mode);
-        setMessages(
-          data.conversation.messages.map((m) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            citations: safeJsonParse<Citation[]>(m.citationsJson, []),
-            attachments: safeJsonParse<Array<{ type: string; filename: string; mimeType: string }>>(
-              m.attachmentsJson,
-              []
-            ),
-            provider: m.provider,
-            model: m.model,
-            createdAt: m.createdAt,
-          }))
-        );
+        const mapped = data.conversation.messages.map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          citations: safeJsonParse<Citation[]>(m.citationsJson, []),
+          attachments: safeJsonParse<Array<{ type: string; filename: string; mimeType: string }>>(
+            m.attachmentsJson,
+            []
+          ),
+          provider: m.provider,
+          model: m.model,
+          createdAt: m.createdAt,
+        }));
+        setHasMoreMessages(Boolean(data.hasMoreMessages));
+        setNextBefore(data.nextBefore ?? null);
+        if (before) {
+          setMessages((prev) => [...mapped, ...prev]);
+        } else {
+          activeConvIdRef.current = data.conversation.id;
+          setConversationId(data.conversation.id);
+          setConversationTitle(data.conversation.title);
+          setMode(data.conversation.mode);
+          setMessages(mapped);
+        }
       } finally {
-        setLoadingConv(false);
+        if (before) setLoadingOlder(false);
+        else setLoadingConv(false);
       }
     },
     [toast]
@@ -193,8 +613,13 @@ export function ChatWorkspace({
   useEffect(() => {
     if (notebookId) return;
     if (urlConvId) {
+      // Do NOT reload and wipe active messages when we just created this chat ourselves
+      if (urlConvId === activeConvIdRef.current) return;
+      activeConvIdRef.current = urlConvId;
+      queueRef.current = [];
       loadConversation(urlConvId);
-    } else {
+    } else if (!processingQueueRef.current) {
+      activeConvIdRef.current = null;
       setConversationId(null);
       setConversationTitle("New Chat");
       setMessages([]);
@@ -203,7 +628,9 @@ export function ChatWorkspace({
 
   useEffect(() => {
     const resetHandler = () => {
+      queueRef.current = [];
       abortRef.current?.abort();
+      activeConvIdRef.current = null;
       setConversationId(null);
       setConversationTitle("New Chat");
       setMessages([]);
@@ -227,8 +654,9 @@ export function ChatWorkspace({
   }, [conversationId, router]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streaming]);
+    if (loadingOlder) return;
+    bottomRef.current?.scrollIntoView({ behavior: streaming ? "auto" : "smooth" });
+  }, [messages.length, streaming, loadingOlder]);
 
   const handleImagePick = (files: FileList | null) => {
     if (!files) return;
@@ -262,59 +690,15 @@ export function ChatWorkspace({
       });
   };
 
-  const sendMessage = async (opts?: {
-    overrideText?: string;
-    editMessageId?: string;
-    regenerateFromMessageId?: string;
-  }) => {
-    const text = (opts?.overrideText ?? input).trim();
-    if (!text || streaming) return;
-
-    setStreamError(null);
-    setSearchNotice(null);
-    const imagesToSend = opts?.editMessageId || opts?.regenerateFromMessageId ? [] : pendingImages;
-
-    if (!opts?.overrideText) setInput("");
-    setPendingImages([]);
-    setEditingMsgId(null);
-
-    const tempAssistantId = `temp-a-${Date.now()}`;
-    const tempUserId = `temp-u-${Date.now()}`;
-
-    setMessages((prev) => {
-      if (opts?.regenerateFromMessageId) {
-        const idx = prev.findIndex((m) => m.id === opts.regenerateFromMessageId);
-        const kept = idx >= 0 ? prev.slice(0, idx) : prev;
-        return [...kept, { id: tempAssistantId, role: "assistant", content: "" }];
-      }
-      if (opts?.editMessageId) {
-        const idx = prev.findIndex((m) => m.id === opts.editMessageId);
-        const kept = idx >= 0 ? prev.slice(0, idx) : prev;
-        return [
-          ...kept,
-          { id: tempUserId, role: "user", content: text },
-          { id: tempAssistantId, role: "assistant", content: "" },
-        ];
-      }
-      return [
-        ...prev,
-        {
-          id: tempUserId,
-          role: "user",
-          content: text,
-          attachments: imagesToSend.map((i) => ({
-            type: "image",
-            filename: i.filename,
-            mimeType: i.mimeType,
-          })),
-        },
-        { id: tempAssistantId, role: "assistant", content: "" },
-      ];
-    });
-
-    setStreaming(true);
+  const runJob = async (job: QueuedChatJob) => {
     const controller = new AbortController();
     abortRef.current = controller;
+
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === job.tempAssistantId ? { ...m, queued: false, errorMessage: null } : m
+      )
+    );
 
     try {
       const res = await fetch("/api/chat/stream", {
@@ -322,15 +706,15 @@ export function ChatWorkspace({
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
-          conversationId: conversationId ?? undefined,
-          message: text,
-          mode,
-          provider: selectedProvider || undefined,
+          conversationId: activeConvIdRef.current ?? undefined,
+          message: job.text,
+          mode: job.mode,
+          provider: job.provider || undefined,
           notebookId,
-          enableWebSearch: enableWebSearch || mode === "search" || mode === "shopping",
-          editMessageId: opts?.editMessageId,
-          regenerateFromMessageId: opts?.regenerateFromMessageId,
-          images: imagesToSend.map((img) => ({
+          enableWebSearch: job.enableWebSearch,
+          editMessageId: job.editMessageId,
+          regenerateFromMessageId: job.regenerateFromMessageId,
+          images: job.images.map((img) => ({
             mimeType: img.mimeType,
             base64: img.base64,
             filename: img.filename,
@@ -341,8 +725,11 @@ export function ChatWorkspace({
       if (!res.ok) {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         const msg = errData.error || `Request failed (${res.status})`;
-        setStreamError(msg);
-        setMessages((prev) => prev.filter((m) => m.id !== tempAssistantId));
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === job.tempAssistantId ? { ...m, queued: false, errorMessage: msg } : m
+          )
+        );
         return;
       }
 
@@ -372,6 +759,8 @@ export function ChatWorkspace({
 
           if (eventName === "meta") {
             if (typeof payload.conversationId === "string") {
+              // Update ref BEFORE replaceState so useEffect([urlConvId]) never reloads mid-stream
+              activeConvIdRef.current = payload.conversationId;
               setConversationId(payload.conversationId);
               if (!notebookId && !urlConvId) {
                 window.history.replaceState(null, "", `/app?c=${payload.conversationId}`);
@@ -382,10 +771,10 @@ export function ChatWorkspace({
             }
             setMessages((prev) =>
               prev.map((m) => {
-                if (m.id === tempUserId && typeof payload.userMessageId === "string") {
+                if (m.id === job.tempUserId && typeof payload.userMessageId === "string") {
                   return { ...m, id: payload.userMessageId };
                 }
-                if (m.id === tempAssistantId) {
+                if (m.id === job.tempAssistantId) {
                   return {
                     ...m,
                     provider: typeof payload.provider === "string" ? payload.provider : null,
@@ -398,11 +787,10 @@ export function ChatWorkspace({
                 return m;
               })
             );
-            window.dispatchEvent(new CustomEvent("nous:conversations-changed"));
           } else if (eventName === "token" && typeof payload.text === "string") {
             setMessages((prev) =>
               prev.map((m) =>
-                m.id === tempAssistantId
+                m.id === job.tempAssistantId
                   ? { ...m, content: m.content + (payload.text as string) }
                   : m
               )
@@ -410,28 +798,140 @@ export function ChatWorkspace({
           } else if (eventName === "done") {
             setMessages((prev) =>
               prev.map((m) =>
-                m.id === tempAssistantId && typeof payload.messageId === "string"
-                  ? { ...m, id: payload.messageId }
+                m.id === job.tempAssistantId && typeof payload.messageId === "string"
+                  ? { ...m, id: payload.messageId, queued: false }
                   : m
               )
             );
           } else if (eventName === "error" && typeof payload.message === "string") {
-            setStreamError(payload.message);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === job.tempAssistantId
+                  ? { ...m, queued: false, errorMessage: payload.message as string }
+                  : m
+              )
+            );
           }
         }
       }
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
-        setStreamError("Connection interrupted while streaming response.");
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === job.tempAssistantId
+              ? { ...m, queued: false, errorMessage: "Connection interrupted while streaming response." }
+              : m
+          )
+        );
       }
     } finally {
-      setStreaming(false);
       abortRef.current = null;
       window.dispatchEvent(new CustomEvent("nous:conversations-changed"));
     }
   };
 
+  const drainQueue = async () => {
+    if (processingQueueRef.current) return;
+    processingQueueRef.current = true;
+    setStreaming(true);
+    try {
+      while (queueRef.current.length > 0) {
+        const nextJob = queueRef.current.shift()!;
+        await runJob(nextJob);
+      }
+    } finally {
+      processingQueueRef.current = false;
+      setStreaming(false);
+    }
+  };
+
+  const sendMessage = async (opts?: {
+    overrideText?: string;
+    editMessageId?: string;
+    regenerateFromMessageId?: string;
+    retryAssistantId?: string;
+  }) => {
+    const text = (opts?.overrideText ?? input).trim();
+    if (!text) return;
+
+    setStreamError(null);
+    setSearchNotice(null);
+    const imagesToSend =
+      opts?.editMessageId || opts?.regenerateFromMessageId || opts?.retryAssistantId
+        ? []
+        : pendingImages;
+
+    if (!opts?.overrideText) setInput("");
+    if (imagesToSend.length > 0) setPendingImages([]);
+    setEditingMsgId(null);
+
+    const seq = ++seqRef.current;
+    const isQueuedNow = processingQueueRef.current;
+    const tempAssistantId = opts?.retryAssistantId ?? `temp-a-${Date.now()}-${seq}`;
+    const tempUserId = `temp-u-${Date.now()}-${seq}`;
+
+    setMessages((prev) => {
+      if (opts?.retryAssistantId) {
+        return prev.map((m) =>
+          m.id === opts.retryAssistantId
+            ? { ...m, content: "", queued: isQueuedNow, errorMessage: null }
+            : m
+        );
+      }
+      if (opts?.regenerateFromMessageId) {
+        const idx = prev.findIndex((m) => m.id === opts.regenerateFromMessageId);
+        const kept = idx >= 0 ? prev.slice(0, idx) : prev;
+        return [
+          ...kept,
+          { id: tempAssistantId, role: "assistant", content: "", queued: isQueuedNow },
+        ];
+      }
+      if (opts?.editMessageId) {
+        const idx = prev.findIndex((m) => m.id === opts.editMessageId);
+        const kept = idx >= 0 ? prev.slice(0, idx) : prev;
+        return [
+          ...kept,
+          { id: tempUserId, role: "user", content: text },
+          { id: tempAssistantId, role: "assistant", content: "", queued: isQueuedNow },
+        ];
+      }
+      return [
+        ...prev,
+        {
+          id: tempUserId,
+          role: "user",
+          content: text,
+          attachments: imagesToSend.map((i) => ({
+            type: "image",
+            filename: i.filename,
+            mimeType: i.mimeType,
+          })),
+        },
+        { id: tempAssistantId, role: "assistant", content: "", queued: isQueuedNow },
+      ];
+    });
+
+    queueRef.current.push({
+      text,
+      tempUserId,
+      tempAssistantId,
+      editMessageId: opts?.editMessageId,
+      regenerateFromMessageId: opts?.retryAssistantId
+        ? opts.retryAssistantId.startsWith("temp-")
+          ? undefined
+          : opts.retryAssistantId
+        : opts?.regenerateFromMessageId,
+      images: imagesToSend,
+      mode,
+      provider: selectedProvider || undefined,
+      enableWebSearch: enableWebSearch || mode === "search" || mode === "shopping",
+    });
+
+    void drainQueue();
+  };
+
   const stopStreaming = () => {
+    queueRef.current = [];
     abortRef.current?.abort();
   };
 
@@ -552,6 +1052,108 @@ export function ChatWorkspace({
     window.speechSynthesis.speak(utter);
   };
 
+  const sendRef = useRef<typeof sendMessage>(sendMessage);
+  sendRef.current = sendMessage;
+
+  const handleStartEdit = useCallback((msg: ChatMessage) => {
+    setEditingMsgId(msg.id);
+    setEditingText(msg.content);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingMsgId(null);
+  }, []);
+
+  const editingTextRef = useRef(editingText);
+  editingTextRef.current = editingText;
+  const handleSubmitEdit = useCallback((msgId: string) => {
+    sendRef.current({ overrideText: editingTextRef.current, editMessageId: msgId });
+  }, []);
+
+  const handleRegenerate = useCallback((prompt: string, assistantId: string) => {
+    sendRef.current({ overrideText: prompt, regenerateFromMessageId: assistantId });
+  }, []);
+
+  const handleRetryFailed = useCallback((prompt: string, assistantId: string) => {
+    sendRef.current({ overrideText: prompt, retryAssistantId: assistantId });
+  }, []);
+
+  const handlePickMood = useCallback((choice: string) => {
+    sendRef.current({
+      overrideText: choice,
+    });
+  }, []);
+
+  const copyRef = useRef(copyMessage);
+  copyRef.current = copyMessage;
+  const handleCopyStable = useCallback((msg: ChatMessage) => {
+    copyRef.current(msg);
+  }, []);
+
+  const speakRef = useRef(toggleSpeak);
+  speakRef.current = toggleSpeak;
+  const handleSpeakStable = useCallback((msg: ChatMessage) => {
+    speakRef.current(msg);
+  }, []);
+
+  const saveRef = useRef(saveToLibrary);
+  saveRef.current = saveToLibrary;
+  const handleSaveStable = useCallback((msg: ChatMessage) => {
+    saveRef.current(msg);
+  }, []);
+
+  // Memoized so typing in the composer textarea NEVER re-renders the message list
+  const renderedMessages = useMemo(
+    () =>
+      messages.map((msg, idx) => {
+        const isLastAssistant = msg.role !== "user" && idx === messages.length - 1;
+        const prevUserContent =
+          msg.role !== "user" && idx > 0 && messages[idx - 1]?.role === "user"
+            ? messages[idx - 1].content
+            : null;
+        return (
+          <MessageItem
+            key={msg.id}
+            msg={msg}
+            isLastAssistant={isLastAssistant}
+            streaming={!msg.queued && !msg.errorMessage && !msg.content && streaming}
+            isEditing={editingMsgId === msg.id}
+            editingText={editingMsgId === msg.id ? editingText : ""}
+            copied={copiedId === msg.id}
+            speaking={speakingId === msg.id}
+            prevUserContent={prevUserContent}
+            onStartEdit={handleStartEdit}
+            onCancelEdit={handleCancelEdit}
+            onChangeEditText={setEditingText}
+            onSubmitEdit={handleSubmitEdit}
+            onCopy={handleCopyStable}
+            onToggleSpeak={handleSpeakStable}
+            onSave={handleSaveStable}
+            onRegenerate={handleRegenerate}
+            onRetryFailed={handleRetryFailed}
+            onPickMood={handlePickMood}
+          />
+        );
+      }),
+    [
+      messages,
+      streaming,
+      editingMsgId,
+      editingText,
+      copiedId,
+      speakingId,
+      handleStartEdit,
+      handleCancelEdit,
+      handleSubmitEdit,
+      handleCopyStable,
+      handleSpeakStable,
+      handleSaveStable,
+      handleRegenerate,
+      handleRetryFailed,
+      handlePickMood,
+    ]
+  );
+
   return (
     <div className="flex h-full flex-col">
       {/* Top workspace header */}
@@ -670,223 +1272,32 @@ export function ChatWorkspace({
             </div>
           ) : messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center sm:py-20">
-              <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
+              <h1 className="text-[32px] font-semibold leading-tight tracking-tight sm:text-[38px]">
                 {notebookId
                   ? `Ask anything inside ${notebookTitle || "your notebook"}`
                   : `How can I help, ${user.name.split(" ")[0]}?`}
               </h1>
-              <p className="mt-2 max-w-md text-sm text-[var(--text-secondary)]">
-                {notebookId
-                  ? "Answers are grounded in your uploaded documents with page-level source citations."
-                  : "Ask in English, Tamil, Tanglish, Hindi, Malayalam, Telugu, or Kannada. Upload images or switch modes anytime."}
-              </p>
-
-              {!notebookId && (
-                <div className="mt-8 grid w-full max-w-2xl gap-2.5 sm:grid-cols-2">
-                  {STARTERS.map((starter) => (
-                    <button
-                      key={starter}
-                      type="button"
-                      onClick={() => setInput(starter)}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3.5 text-left text-xs leading-relaxed text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text)]"
-                    >
-                      {starter}
-                    </button>
-                  ))}
-                </div>
+              {notebookId && (
+                <p className="mt-2.5 max-w-md text-[16px] leading-relaxed text-[var(--text-secondary)]">
+                  Answers are grounded in your uploaded documents with page-level source citations.
+                </p>
               )}
             </div>
           ) : (
             <div className="space-y-6">
-              {messages.map((msg, idx) => {
-                const isUser = msg.role === "user";
-                const isLastAssistant = !isUser && idx === messages.length - 1;
-                return (
-                  <div
-                    key={msg.id}
-                    className={cn(
-                      "animate-fade-up flex flex-col",
-                      isUser ? "items-end" : "items-start"
-                    )}
+              {hasMoreMessages && conversationId && nextBefore && (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    disabled={loadingOlder}
+                    onClick={() => loadConversation(conversationId, nextBefore)}
+                    className="btn-secondary rounded-full px-4 py-1.5 text-xs font-medium disabled:opacity-50"
                   >
-                    {isUser ? (
-                      <div className="max-w-[88%] rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3 text-sm leading-relaxed sm:max-w-[78%]">
-                        {editingMsgId === msg.id ? (
-                          <div className="space-y-2">
-                            <textarea
-                              value={editingText}
-                              onChange={(e) => setEditingText(e.target.value)}
-                              className="input-field w-full p-2 text-sm"
-                              rows={3}
-                            />
-                            <div className="flex justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setEditingMsgId(null)}
-                                className="btn-secondary rounded-lg px-2.5 py-1 text-xs"
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  sendMessage({
-                                    overrideText: editingText,
-                                    editMessageId: msg.id,
-                                  })
-                                }
-                                className="btn-primary rounded-lg px-2.5 py-1 text-xs"
-                              >
-                                Send
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <>
-                            {msg.attachments && msg.attachments.length > 0 && (
-                              <div className="mb-2 flex flex-wrap gap-1.5">
-                                {msg.attachments.map((att, i) => (
-                                  <span
-                                    key={i}
-                                    className="rounded-md border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
-                                  >
-                                    {att.filename}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                            <p className="whitespace-pre-wrap">{msg.content}</p>
-                            <div className="mt-1.5 flex justify-end">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingMsgId(msg.id);
-                                  setEditingText(msg.content);
-                                }}
-                                className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text)]"
-                              >
-                                <Edit3 className="h-3 w-3" /> Edit
-                              </button>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="w-full">
-                        <div className="mb-1.5 flex items-center gap-2 text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                          <span className="font-semibold text-[var(--text)]">NOUS</span>
-                          {msg.provider && (
-                            <span>
-                              {msg.provider}
-                              {msg.model ? ` · ${msg.model}` : ""}
-                            </span>
-                          )}
-                        </div>
-
-                        {msg.content ? (
-                          <MarkdownRenderer content={msg.content} />
-                        ) : streaming && isLastAssistant ? (
-                          <div className="flex items-center gap-1.5 py-2">
-                            <span className="typing-dot h-2 w-2 rounded-full bg-[var(--text)]" />
-                            <span className="typing-dot h-2 w-2 rounded-full bg-[var(--text)]" />
-                            <span className="typing-dot h-2 w-2 rounded-full bg-[var(--text)]" />
-                          </div>
-                        ) : null}
-
-                        {/* Citations */}
-                        {msg.citations && msg.citations.length > 0 && (
-                          <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3">
-                            <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                              Sources &amp; Citations
-                            </div>
-                            <div className="grid gap-1.5 sm:grid-cols-2">
-                              {msg.citations.slice(0, 6).map((c, i) => (
-                                <div
-                                  key={i}
-                                  className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs"
-                                >
-                                  {c.url ? (
-                                    <a
-                                      href={c.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="font-medium underline-offset-2 hover:underline"
-                                    >
-                                      {c.title}
-                                    </a>
-                                  ) : (
-                                    <div className="font-medium">
-                                      {c.title}
-                                      {c.pageNumber ? ` · p. ${c.pageNumber}` : ""}
-                                    </div>
-                                  )}
-                                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                                    {c.source || c.retrievalMode || "document"}
-                                    {c.publishedDate ? ` · ${c.publishedDate}` : ""}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Actions */}
-                        {msg.content && !(streaming && isLastAssistant) && (
-                          <div className="mt-2.5 flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-muted)]">
-                            <button
-                              type="button"
-                              onClick={() => copyMessage(msg)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
-                            >
-                              {copiedId === msg.id ? (
-                                <Check className="h-3.5 w-3.5" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                              {copiedId === msg.id ? "Copied" : "Copy"}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => toggleSpeak(msg)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
-                            >
-                              {speakingId === msg.id ? (
-                                <VolumeX className="h-3.5 w-3.5" />
-                              ) : (
-                                <Volume2 className="h-3.5 w-3.5" />
-                              )}
-                              {speakingId === msg.id ? "Stop audio" : "Listen"}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => saveToLibrary(msg)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
-                            >
-                              <Bookmark className="h-3.5 w-3.5" />
-                              Save
-                            </button>
-                            {idx > 0 && messages[idx - 1]?.role === "user" && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  sendMessage({
-                                    overrideText: messages[idx - 1].content,
-                                    regenerateFromMessageId: msg.id,
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-surface)] hover:text-[var(--text)]"
-                              >
-                                <RefreshCw className="h-3.5 w-3.5" />
-                                Regenerate
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                    {loadingOlder ? "Loading older messages…" : "Load older messages"}
+                  </button>
+                </div>
+              )}
+              {renderedMessages}
 
               {searchNotice && (
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
@@ -895,8 +1306,30 @@ export function ChatWorkspace({
               )}
 
               {streamError && (
-                <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-400">
-                  {streamError}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-400">
+                  <span>{streamError}</span>
+                  {(() => {
+                    const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
+                    if (!lastUserMsg) return null;
+                    return (
+                      <button
+                        type="button"
+                        disabled={streaming}
+                        onClick={() =>
+                          sendMessage({
+                            overrideText: lastUserMsg.content,
+                            editMessageId: lastUserMsg.id.startsWith("temp-")
+                              ? undefined
+                              : lastUserMsg.id,
+                          })
+                        }
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-red-400/40 bg-red-500/15 px-3 py-1 font-medium text-red-200 transition hover:bg-red-500/25 disabled:opacity-50"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        Retry
+                      </button>
+                    );
+                  })()}
                 </div>
               )}
               <div ref={bottomRef} />
@@ -945,7 +1378,7 @@ export function ChatWorkspace({
                   : "Message NOUS in any language (Enter to send, Shift+Enter for newline)…"
               }
               rows={2}
-              className="w-full resize-none bg-transparent px-1.5 text-sm leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--text-muted)]"
+              className="w-full resize-none bg-transparent px-1.5 text-[16px] leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--text-muted)]"
             />
 
             <div className="mt-2 flex items-center justify-between gap-2">
@@ -995,33 +1428,31 @@ export function ChatWorkspace({
                 </button>
               </div>
 
-              {streaming ? (
-                <button
-                  type="button"
-                  onClick={stopStreaming}
-                  className="btn-secondary inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium"
-                >
-                  <Square className="h-3 w-3 fill-current" />
-                  Stop
-                </button>
-              ) : (
+              <div className="flex items-center gap-1.5">
+                {streaming && (
+                  <button
+                    type="button"
+                    onClick={stopStreaming}
+                    className="btn-secondary inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    Stop
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => sendMessage()}
                   disabled={!input.trim()}
                   className="btn-primary inline-flex h-8 w-8 items-center justify-center rounded-xl disabled:opacity-40"
-                  aria-label="Send message"
+                  aria-label={streaming ? "Queue message" : "Send message"}
+                  title={streaming ? "Send next (queued)" : "Send message"}
                 >
-                  {streaming ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <ArrowUp className="h-4 w-4" />
-                  )}
+                  <ArrowUp className="h-4 w-4" />
                 </button>
-              )}
+              </div>
             </div>
           </div>
-          <p className="mt-1.5 text-center text-[11px] text-[var(--text-muted)]">
+          <p className="mt-1.5 text-center text-[14px] text-[var(--text-muted)]">
             NOUS can make mistakes. Verify important exam answers, prices, and critical decisions.
           </p>
         </div>
